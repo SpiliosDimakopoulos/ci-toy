@@ -42,6 +42,9 @@ jobs:
           curl -fsSL --retry 3 -o gl.tgz "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/gitleaks_${VERSION}_linux_x64.tar.gz"
           echo "$SHA256  gl.tgz" | sha256sum -c --quiet
           tar xzf gl.tgz gitleaks
+          # a made-up key must be found first, or a clean result means nothing
+          mkdir canary && python -c "import hashlib; print('service_api_key = \"' + hashlib.sha256(b'canary').hexdigest()[:40] + '\"')" > canary/x.py
+          if ./gitleaks dir canary --redact --no-banner --log-level fatal; then echo "::error::the secret scan finds nothing"; exit 1; fi
           cd "$GITHUB_WORKSPACE" && "$RUNNER_TEMP/gitleaks" dir . --redact --no-banner --verbose
       - name: Tests
         if: ${{ !cancelled() && inputs.test != '' && (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch) }}
