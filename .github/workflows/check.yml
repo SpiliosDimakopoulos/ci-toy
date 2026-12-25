@@ -8,6 +8,8 @@ on:
       runner: {type: string, default: ubuntu-slim, description: "ubuntu-slim: 1 core, 15 min at most, a third of the price"}
       timeout: {type: number, default: 12}
       python: {type: string, default: "3.12"}
+      apt: {type: string, default: "", description: "Ubuntu packages the tests need, such as ffmpeg"}
+      pythonpath: {type: string, default: "", description: "folders of the repo to import from, besides its root; space-separated"}
       install: {type: string, default: "", description: "shell lines before the tests"}
       tests: {type: string, default: auto, description: "auto: each test_*.py on its own; none; or shell lines"}
       ruff_exclude: {type: string, default: "", description: "comma-separated paths, for templates that are not valid Python"}
@@ -50,8 +52,11 @@ jobs:
         if: ${{ !cancelled() && inputs.tests != 'none' && (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch) }}
         env:
           INSTALL: ${{ inputs.install }}
+          APT: ${{ inputs.apt }}
+          FOLDERS: ${{ inputs.pythonpath }}
           TESTS: ${{ inputs.tests }}
         run: |
+          if [ -n "$APT" ]; then sudo apt-get update -qq; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $APT >/dev/null; fi
           pip install -q pytest
           bash -eo pipefail -c "$INSTALL"
           if [ "$TESTS" != auto ]; then bash -eo pipefail -c "$TESTS"; exit; fi
@@ -67,7 +72,7 @@ jobs:
           def call(cmd, cwd):
               try:
                   p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=240, stdin=subprocess.DEVNULL,
-                                     env={**os.environ, "PYTHONPATH": os.environ.get("PYTHONPATH") or str(cwd), "PYTHONDONTWRITEBYTECODE": "1"})
+                                     env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, [cwd, *(cwd / d for d in os.environ["FOLDERS"].split())])), "PYTHONDONTWRITEBYTECODE": "1"})
                   return p.returncode, p.stdout + p.stderr
               except subprocess.TimeoutExpired:
                   return 124, "no answer in 240 s"
