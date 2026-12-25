@@ -1,1 +1,2 @@
 tests/test_windows.py  # needs winreg
+# rehearsal of a caller pull request, 25 Dec
