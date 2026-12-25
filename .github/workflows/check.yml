@@ -11,7 +11,7 @@ on:
       apt: {type: string, default: "", description: "Ubuntu packages the tests need, such as ffmpeg"}
       pythonpath: {type: string, default: "", description: "folders of the repo to import from, besides its root; space-separated"}
       install: {type: string, default: "", description: "shell lines before the tests"}
-      tests: {type: string, default: auto, description: "auto: each test_*.py on its own; none; or shell lines"}
+      tests: {type: string, default: auto, description: "auto: each test_*.py on its own under pytest; scripts: each as `python <file>`, for unittest scripts that set their own import path; none; or shell lines"}
       ruff_exclude: {type: string, default: "", description: "comma-separated paths, for templates that are not valid Python"}
 
 permissions:
@@ -44,10 +44,20 @@ jobs:
           curl -fsSL --retry 3 -o gl.tgz "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/gitleaks_${VERSION}_linux_x64.tar.gz"
           echo "$SHA256  gl.tgz" | sha256sum -c --quiet
           tar xzf gl.tgz gitleaks
-          # a made-up key must be found first, or a clean result means nothing
-          mkdir canary && python -c "import hashlib; print('service_api_key = \"' + hashlib.sha256(b'canary').hexdigest()[:40] + '\"')" > canary/x.py
-          if ./gitleaks dir canary --redact --no-banner --log-level fatal; then echo "::error::the secret scan finds nothing"; exit 1; fi
-          cd "$GITHUB_WORKSPACE" && "$RUNNER_TEMP/gitleaks" dir . --redact --no-banner --verbose
+          # The rule that guesses by randomness is not used on test and sample data; every known key format is, everywhere.
+          printf '%s\n' '[extend]' 'useDefault = true' '[[allowlists]]' 'targetRules = ["generic-api-key"]' "paths = ['''(^|/)(tests?|fixtures|samples)/''']" > gl.toml
+          # Two made-up keys must be found first, a guessed one and a GitHub one among the tests, or a clean result means nothing.
+          mkdir -p canary/tests
+          python - <<'PY'
+          import hashlib
+          h = hashlib.sha256(b"canary").hexdigest()
+          open("canary/x.py", "w").write(f'service_api_key = "{h[:40]}"')
+          open("canary/tests/x.py", "w").write(f'a = "ghp_{h[:36]}"')
+          open("canary/tests/y.py", "w").write(f'service_api_key = "{h[:40]}"')
+          PY
+          ./gitleaks dir canary -c gl.toml --redact --no-banner --log-level fatal --exit-code 0 --report-format json --report-path found.json
+          python -c "import json; f = sorted((x['File'], x['RuleID']) for x in json.load(open('found.json'))); print(f); assert f == [('canary/tests/x.py', 'github-pat'), ('canary/x.py', 'generic-api-key')], 'the secret scan does not find what it must'"
+          cd "$GITHUB_WORKSPACE" && "$RUNNER_TEMP/gitleaks" dir . -c "$RUNNER_TEMP/gl.toml" --redact --no-banner --verbose
       - name: Tests
         if: ${{ !cancelled() && inputs.tests != 'none' && (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch) }}
         env:
@@ -59,7 +69,7 @@ jobs:
           if [ -n "$APT" ]; then sudo apt-get update -qq; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $APT >/dev/null; fi
           pip install -q pytest
           bash -eo pipefail -c "$INSTALL"
-          if [ "$TESTS" != auto ]; then bash -eo pipefail -c "$TESTS"; exit; fi
+          if [ "$TESTS" != auto ] && [ "$TESTS" != scripts ]; then bash -eo pipefail -c "$TESTS"; exit; fi
           python - <<'PY'
           # Every test_*.py alone, one copy of the repo per core, so that no file can disturb another. .github/ci-skip.txt
           # names the files that cannot pass here: "<path>  # <reason>".
@@ -69,10 +79,12 @@ jobs:
           files = sorted(p.relative_to(root).as_posix() for p in root.rglob("test_*.py") if "node_modules" not in p.parts)
           gone = skip - set(files); todo = queue.Queue(); bad = []; done = []
           [todo.put(f) for f in files if f not in skip]
+          scripts = os.environ["TESTS"] == "scripts"
           def call(cmd, cwd):
+              folders = [*([] if scripts else [cwd]), *(cwd / d for d in os.environ["FOLDERS"].split())]
               try:
                   p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=240, stdin=subprocess.DEVNULL,
-                                     env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, [cwd, *(cwd / d for d in os.environ["FOLDERS"].split())])), "PYTHONDONTWRITEBYTECODE": "1"})
+                                     env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, folders)), "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"})
                   return p.returncode, p.stdout + p.stderr
               except subprocess.TimeoutExpired:
                   return 124, "no answer in 240 s"
@@ -81,8 +93,9 @@ jobs:
               while True:
                   try: f = todo.get_nowait()
                   except queue.Empty: return
-                  t = time.time(); rc, out = call([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", f], cwd)
-                  if rc == 5: rc, out = call([sys.executable, f], cwd)   # a plain script, not a pytest file
+                  t = time.time(); own = scripts and "__main__" in (cwd / f).read_text("utf-8", "replace")
+                  rc, out = call([sys.executable, f] if own else [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", f], cwd)
+                  if rc == 5 and not own: rc, out = call([sys.executable, f], cwd)   # a plain script, not a pytest file
                   done.append(f)
                   if rc: bad.append(f); print(f"::group::FAILED {f} ({time.time() - t:.0f} s)\n{out[-6000:]}\n::endgroup::\n::error file={f}::{f} failed", flush=True)
           crew = [threading.Thread(target=work, args=(n,)) for n in range(os.cpu_count() or 1)]

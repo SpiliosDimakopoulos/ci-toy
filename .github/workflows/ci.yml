@@ -9,5 +9,6 @@ jobs:
     uses: ./.github/workflows/check.yml
     with:
       install: pip install -q -r requirements.txt
+      tests: scripts
       apt: figlet
       pythonpath: src tests
