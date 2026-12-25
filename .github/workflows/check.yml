@@ -1,0 +1,53 @@
+# The one check every repo of the org calls (README.md). One job, because every job is billed at least one whole minute.
+# On each push: syntax and undefined names (ruff), leaked secrets (gitleaks). On the default branch, a pull request, the
+# schedule or by hand: the repo's own tests too.
+name: check
+on:
+  workflow_call:
+    inputs:
+      runner: {type: string, default: ubuntu-slim, description: "ubuntu-slim: 1 core, 15 min at most, a third of the price"}
+      timeout: {type: number, default: 12}
+      python: {type: string, default: "3.12"}
+      install: {type: string, default: "", description: "shell lines before the tests"}
+      test: {type: string, default: "", description: "shell lines that run the tests"}
+      ruff_exclude: {type: string, default: "", description: "comma-separated paths, for templates that are not valid Python"}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout }}
+    env:
+      PYTHONUTF8: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with: {python-version: "${{ inputs.python }}"}
+      - name: Code that cannot run (syntax, undefined names)
+        env: {EXCLUDE: "${{ inputs.ruff_exclude }}"}
+        run: |
+          pip install -q ruff==0.17.8
+          ruff check . --isolated --select E9,F63,F7,F82 --output-format github ${EXCLUDE:+--exclude "$EXCLUDE"}
+      - name: Leaked secrets
+        if: ${{ !cancelled() }}
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o gl.tgz "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SHA256  gl.tgz" | sha256sum -c --quiet
+          tar xzf gl.tgz gitleaks
+          cd "$GITHUB_WORKSPACE" && "$RUNNER_TEMP/gitleaks" dir . --redact --no-banner --verbose
+      - name: Tests
+        if: ${{ !cancelled() && inputs.test != '' && (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch) }}
+        env:
+          INSTALL: ${{ inputs.install }}
+          TEST: ${{ inputs.test }}
+        run: |
+          bash -eo pipefail -c "$INSTALL"
+          bash -eo pipefail -c "$TEST"
