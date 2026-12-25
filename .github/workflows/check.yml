@@ -9,7 +9,7 @@ on:
       timeout: {type: number, default: 12}
       python: {type: string, default: "3.12"}
       install: {type: string, default: "", description: "shell lines before the tests"}
-      test: {type: string, default: "", description: "shell lines that run the tests"}
+      tests: {type: string, default: auto, description: "auto: each test_*.py on its own; none; or shell lines"}
       ruff_exclude: {type: string, default: "", description: "comma-separated paths, for templates that are not valid Python"}
 
 permissions:
@@ -47,10 +47,43 @@ jobs:
           if ./gitleaks dir canary --redact --no-banner --log-level fatal; then echo "::error::the secret scan finds nothing"; exit 1; fi
           cd "$GITHUB_WORKSPACE" && "$RUNNER_TEMP/gitleaks" dir . --redact --no-banner --verbose
       - name: Tests
-        if: ${{ !cancelled() && inputs.test != '' && (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch) }}
+        if: ${{ !cancelled() && inputs.tests != 'none' && (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch) }}
         env:
           INSTALL: ${{ inputs.install }}
-          TEST: ${{ inputs.test }}
+          TESTS: ${{ inputs.tests }}
         run: |
+          pip install -q pytest
           bash -eo pipefail -c "$INSTALL"
-          bash -eo pipefail -c "$TEST"
+          if [ "$TESTS" != auto ]; then bash -eo pipefail -c "$TESTS"; exit; fi
+          python - <<'PY'
+          # Every test_*.py alone, one copy of the repo per core, so that no file can disturb another. .github/ci-skip.txt
+          # names the files that cannot pass here: "<path>  # <reason>".
+          import os, pathlib, queue, shutil, subprocess, sys, threading, time
+          root = pathlib.Path.cwd(); note = root / ".github/ci-skip.txt"
+          skip = {l.split("#")[0].strip() for l in note.read_text("utf-8").splitlines()} - {""} if note.exists() else set()
+          files = sorted(p.relative_to(root).as_posix() for p in root.rglob("test_*.py") if "node_modules" not in p.parts)
+          gone = skip - set(files); todo = queue.Queue(); bad = []; done = []
+          [todo.put(f) for f in files if f not in skip]
+          def call(cmd, cwd):
+              try:
+                  p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=240, stdin=subprocess.DEVNULL,
+                                     env={**os.environ, "PYTHONPATH": os.environ.get("PYTHONPATH") or str(cwd), "PYTHONDONTWRITEBYTECODE": "1"})
+                  return p.returncode, p.stdout + p.stderr
+              except subprocess.TimeoutExpired:
+                  return 124, "no answer in 240 s"
+          def work(n):
+              cwd = pathlib.Path(os.environ["RUNNER_TEMP"], f"copy{n}", root.name); shutil.copytree(root, cwd, symlinks=True)
+              while True:
+                  try: f = todo.get_nowait()
+                  except queue.Empty: return
+                  t = time.time(); rc, out = call([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", f], cwd)
+                  if rc == 5: rc, out = call([sys.executable, f], cwd)   # a plain script, not a pytest file
+                  done.append(f)
+                  if rc: bad.append(f); print(f"::group::FAILED {f} ({time.time() - t:.0f} s)\n{out[-6000:]}\n::endgroup::\n::error file={f}::{f} failed", flush=True)
+          crew = [threading.Thread(target=work, args=(n,)) for n in range(os.cpu_count() or 1)]
+          [t.start() for t in crew]; [t.join() for t in crew]
+          print(f"{len(done)} test files run, {len(bad)} failed, {len(skip) - len(gone)} skipped by ci-skip.txt")
+          for f in sorted(gone): print(f"::warning::ci-skip.txt names {f}, which does not exist")
+          lost = len(files) - (len(skip) - len(gone)) - len(done)
+          sys.exit(bool(bad) or lost > 0 or not done)
+          PY

@@ -8,5 +8,4 @@ jobs:
   check:
     uses: ./.github/workflows/check.yml
     with:
-      install: pip install -q pytest
-      test: python -m pytest -q
+      install: pip install -q -r requirements.txt
