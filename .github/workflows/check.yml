@@ -26,19 +26,21 @@ jobs:
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with: {persist-credentials: false}
+        with: {persist-credentials: false, fetch-depth: 20}  # the newest commits, for the secret scan
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with: {python-version: "${{ inputs.python }}"}
       - name: Code that cannot run (syntax, undefined names)
         env: {EXCLUDE: "${{ inputs.ruff_exclude }}"}
         run: |
           pip install -q ruff==0.17.8
-          ruff check . --isolated --select E9,F63,F7,F82 --output-format github ${EXCLUDE:+--exclude "$EXCLUDE"}
+          # By itself ruff leaves out what .gitignore names and folders called build or dist. A clean checkout holds only the repo's own files.
+          ruff check . --isolated --no-respect-gitignore --select E9,F63,F7,F82 --output-format github --exclude "${EXCLUDE:-.git}"
       - name: Leaked secrets
         if: ${{ !cancelled() }}
         env:
           VERSION: 8.30.1
           SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          BEFORE: ${{ github.event.before }}
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o gl.tgz "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/gitleaks_${VERSION}_linux_x64.tar.gz"
@@ -57,7 +59,20 @@ jobs:
           PY
           ./gitleaks dir canary -c gl.toml --redact --no-banner --log-level fatal --exit-code 0 --report-format json --report-path found.json
           python -c "import json; f = sorted((x['File'], x['RuleID']) for x in json.load(open('found.json'))); print(f); assert f == [('canary/tests/x.py', 'github-pat'), ('canary/x.py', 'generic-api-key')], 'the secret scan does not find what it must'"
-          cd "$GITHUB_WORKSPACE" && "$RUNNER_TEMP/gitleaks" dir . -c "$RUNNER_TEMP/gl.toml" --redact --no-banner --verbose
+          # A key that a later commit deletes is still in the history. Here too a made-up one must be found first.
+          git init -q past; cp canary/tests/x.py past/; git -C past add .
+          who=(-c user.name=canary -c user.email=canary@localhost)
+          git -C past "${who[@]}" commit -qm add; git -C past rm -q x.py; git -C past "${who[@]}" commit -qm delete
+          ./gitleaks git past -c gl.toml --redact --no-banner --log-level fatal --exit-code 0 --report-format json --report-path past.json
+          python -c "import json; f = [x['RuleID'] for x in json.load(open('past.json'))]; print(f); assert f == ['github-pat'], 'the scan of the history does not find what it must'"
+          cd "$GITHUB_WORKSPACE"
+          scan() { "$RUNNER_TEMP/gitleaks" "$@" -c "$RUNNER_TEMP/gl.toml" --redact --no-banner --verbose; }
+          scan dir .
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            # The commits of this push. A new branch, or a push longer than the checkout: the newest 19 (the 20th has no parent here).
+            if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then new="$BEFORE..HEAD"; else new="-19 HEAD"; fi
+            scan git . --log-opts "$new"
+          fi
       - name: Tests
         if: ${{ !cancelled() && inputs.tests != 'none' && (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch) }}
         env:
@@ -70,13 +85,13 @@ jobs:
           pip install -q pytest
           bash -eo pipefail -c "$INSTALL"
           if [ "$TESTS" != auto ] && [ "$TESTS" != scripts ]; then bash -eo pipefail -c "$TESTS"; exit; fi
-          python - <<'PY'
-          # Every test_*.py alone, one copy of the repo per core, so that no file can disturb another. .github/ci-skip.txt
-          # names the files that cannot pass here: "<path>  # <reason>".
-          import os, pathlib, queue, shutil, subprocess, sys, threading, time
+          python -I -X utf8 - <<'PY'
+          # Every test_*.py and *_test.py alone, one copy of the repo per core; the repo's own files are put back after each.
+          # .github/ci-skip.txt names the files that cannot pass here: "<path>  # <reason>". A file that runs nothing is a failure.
+          import ast, os, pathlib, queue, shutil, subprocess, sys, threading, time
           root = pathlib.Path.cwd(); note = root / ".github/ci-skip.txt"
           skip = {l.split("#")[0].strip() for l in note.read_text("utf-8").splitlines()} - {""} if note.exists() else set()
-          files = sorted(p.relative_to(root).as_posix() for p in root.rglob("test_*.py") if "node_modules" not in p.parts)
+          files = sorted({p.relative_to(root).as_posix() for name in ("test_*.py", "*_test.py") for p in root.rglob(name) if "node_modules" not in p.parts})
           gone = skip - set(files); todo = queue.Queue(); bad = []; done = []
           [todo.put(f) for f in files if f not in skip]
           scripts = os.environ["TESTS"] == "scripts"
@@ -88,14 +103,23 @@ jobs:
                   return p.returncode, p.stdout + p.stderr
               except subprocess.TimeoutExpired:
                   return 124, "no answer in 240 s"
+          def script(path):   # (has an `if __name__ == "__main__"`, does anything at all when it is run)
+              try: body = ast.parse(path.read_text("utf-8-sig", "replace")).body
+              except SyntaxError: return False, False
+              main = any(isinstance(n, ast.If) and "__name__" in ast.unparse(n.test) for n in body)
+              quiet = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign, ast.AnnAssign, ast.Pass)
+              return main, any(not isinstance(n, quiet) and not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)) for n in body)
           def work(n):
               cwd = pathlib.Path(os.environ["RUNNER_TEMP"], f"copy{n}", root.name); shutil.copytree(root, cwd, symlinks=True)
               while True:
                   try: f = todo.get_nowait()
                   except queue.Empty: return
-                  t = time.time(); own = scripts and "__main__" in (cwd / f).read_text("utf-8", "replace")
+                  t = time.time(); main, acts = script(cwd / f); own = scripts and main
                   rc, out = call([sys.executable, f] if own else [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", f], cwd)
-                  if rc == 5 and not own: rc, out = call([sys.executable, f], cwd)   # a plain script, not a pytest file
+                  if rc == 5 and not own:   # pytest found no test in it: a plain script, or a file that tests nothing
+                      if acts: rc, out = call([sys.executable, f], cwd)
+                      else: out += "\nnothing in this file runs"
+                  subprocess.run(["git", "checkout", "-q", "--", "."], cwd=cwd, capture_output=True)
                   done.append(f)
                   if rc: bad.append(f); print(f"::group::FAILED {f} ({time.time() - t:.0f} s)\n{out[-6000:]}\n::endgroup::\n::error file={f}::{f} failed", flush=True)
           crew = [threading.Thread(target=work, args=(n,)) for n in range(os.cpu_count() or 1)]
