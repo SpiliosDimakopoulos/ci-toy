@@ -106,7 +106,7 @@ jobs:
           def script(path):   # (has an `if __name__ == "__main__"`, does anything at all when it is run)
               try: body = ast.parse(path.read_text("utf-8-sig", "replace")).body
               except SyntaxError: return False, False
-              main = any(isinstance(n, ast.If) and "__name__" in ast.unparse(n.test) for n in body)
+              main = any(isinstance(n, ast.If) and "__name__ == '__main__'" in ast.unparse(n.test) for n in body)
               quiet = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign, ast.AnnAssign, ast.Pass)
               return main, any(not isinstance(n, quiet) and not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)) for n in body)
           def work(n):
